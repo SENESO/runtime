@@ -161,12 +161,12 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.Equal(expectedSize, cache.GetCurrentStatistics()!.CurrentEstimatedSize);
         }
 
-        // A retry limit of zero sends every admission through the queued path, so the path a Set takes
-        // once it has lost the lock-free race is covered without relying on a collision to happen. The
-        // working set is far below the limit, so nothing may be rejected, and the tracked size has to
-        // match the sum of the entry sizes exactly.
+        // A retry limit of zero makes every admission back off from its first lost attempt, so the
+        // path a Set takes once it is contending is covered without relying on a collision to happen.
+        // The working set is far below the limit, so nothing may be rejected, and the tracked size has
+        // to match the sum of the entry sizes exactly.
         [ConditionalFact]
-        public void QueuedAdmission_AdmitsEveryEntryAndTracksSizeExactly()
+        public void BackoffAdmission_AdmitsEveryEntryAndTracksSizeExactly()
         {
             const int EntryCount = 10_000;
             const int EntrySize = 8;
@@ -190,11 +190,12 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.Equal((long)EntryCount * EntrySize, cache.GetCurrentStatistics()!.CurrentEstimatedSize);
         }
 
-        // The queued path can also answer "does not fit", and with the retry limit at zero that answer
-        // is produced inside the lock. Nothing about it may depend on contention: the entry is refused
-        // with Capacity, the tracked size is untouched, and an entry that does fit is still admitted.
+        // The admission can also answer "does not fit", and with the retry limit at zero that answer is
+        // produced from a thread that backs off between attempts. Nothing about it may depend on
+        // contention: the entry is refused with Capacity, the tracked size is untouched, and an entry
+        // that does fit is still admitted.
         [ConditionalFact]
-        public void QueuedAdmission_RefusesEntryThatDoesNotFitAndAdmitsTheNextOne()
+        public void BackoffAdmission_RefusesEntryThatDoesNotFitAndAdmitsTheNextOne()
         {
             const int SizeLimit = 10;
 
@@ -234,12 +235,13 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.Equal(SizeLimit, cache.Size);
         }
 
-        // The same key from several threads, every admission through the queued path. A replace that is
-        // admitted must leave the cache holding one entry of that size, and no Set may be reported as a
-        // capacity eviction while the cache is far below its limit: a lost race is not a full cache.
+        // The same key from several threads, every admission backing off from its first loss. A replace
+        // that is admitted must leave the cache holding one entry of that size, and no Set may be
+        // reported as a capacity eviction while the cache is far below its limit: a lost race is not a
+        // full cache.
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [OuterLoop]
-        public void ConcurrentReplaceThroughQueuedPath_KeepsSizeExactAndEvictsNothing()
+        public void ConcurrentReplaceWithBackoff_KeepsSizeExactAndEvictsNothing()
         {
             const int ThreadCount = 8;
             const int SetsPerThread = 2_000;
@@ -283,13 +285,12 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
         }
 
-        // The same shape with the shipped retry limit, so the lock-free attempts and the handoff to the
-        // queued path are both in play. Which one an individual Set takes depends on timing; the
-        // invariants do not: every entry is counted once, and nothing is evicted for capacity while the
-        // cache is far below its limit.
+        // The same shape with the shipped retry limit, so both plain spinning and backing off are in
+        // play. Which one an individual Set takes depends on timing; the invariants do not: every entry
+        // is counted once, and nothing is evicted for capacity while the cache is far below its limit.
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [OuterLoop]
-        public void ConcurrentSetReplaceAcrossBothAdmissionPaths_KeepsSizeExactAndEvictsNothing()
+        public void ConcurrentSetReplace_KeepsSizeExactAndEvictsNothing()
         {
             const int KeyCount = 32;
             const int SetsPerThread = 2_000;
@@ -329,13 +330,13 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
         }
 
-        // A queued admission must not answer "does not fit" from a size it read before it waited on the
-        // lock: with removals running alongside, that size can be obsolete by the time it gets in. Every
-        // insert here fits on its own and the limit is far above the working set, so a Capacity answer
-        // can only be that stale read.
+        // An admission must not answer "does not fit" from a size it read before it backed off: with
+        // removals running alongside, that size can be obsolete by the time the next attempt is made.
+        // Every insert here fits on its own and the limit is far above the working set, so a Capacity
+        // answer can only be that stale read.
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [OuterLoop]
-        public void QueuedAdmission_WithConcurrentRemovals_NeverRefusesAnEntryThatFits()
+        public void Admission_WithConcurrentRemovals_NeverRefusesAnEntryThatFits()
         {
             const int KeyCount = 512;
             const int EntrySize = 4;

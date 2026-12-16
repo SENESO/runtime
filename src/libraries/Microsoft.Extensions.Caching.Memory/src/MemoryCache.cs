@@ -37,16 +37,6 @@ namespace Microsoft.Extensions.Caching.Memory
         private bool _disposed;
         private DateTime _lastExpirationScan;
 
-        private readonly object _sizeLock = new object();
-
-        /// <summary>
-        /// Non-zero while a thread is inside <see cref="_sizeLock" />. A thread that observes it skips
-        /// the lock-free attempts and waits for the lock instead, so the thread inside competes only
-        /// with the writers that were already in flight when it got there, instead of with every Set
-        /// call that arrives while it works.
-        /// </summary>
-        private int _sizeAdmissionQueued;
-
         /// <summary>
         /// Creates a new <see cref="MemoryCache"/> instance.
         /// </summary>
@@ -555,8 +545,9 @@ namespace Microsoft.Extensions.Caching.Memory
         /// <returns>
         /// <see langword="true" /> only when the entry does not fit;
         /// <see langword="false" /> once its size has been committed. Losing a race with another
-        /// writer is never reported as an over capacity answer: the caller retries, and then waits for
-        /// <see cref="_sizeLock" />, until the entry is either admitted or shown not to fit.
+        /// writer is never reported as an over capacity answer: the caller keeps attempting until the
+        /// entry is either admitted or shown not to fit, giving the core up between attempts so that a
+        /// thread that cannot win stops competing with the ones that can.
         /// </returns>
         private bool UpdateCacheSizeExceedsCapacity(CacheEntry entry, CacheEntry? priorEntry, CoherentState coherentState)
         {
@@ -567,40 +558,31 @@ namespace Microsoft.Extensions.Caching.Memory
             }
 
             long priorSize = priorEntry?.Size ?? 0;
-            int retryLimit = _options.SizeAdmissionRetryLimit;
+            int attemptsBeforeBackoff = _options.SizeAdmissionRetryLimit;
 
-            // A failed CompareExchange means another thread committed in the meantime, so a retry
-            // never makes the decision less exact. Those retries are also where a storm of concurrent
-            // Set calls burns its CPU, so a thread that keeps losing gives up spinning and queues on
-            // _sizeLock, which lets one contender at a time make the attempt. While it is inside,
-            // _sizeAdmissionQueued sends the other writers to the lock as well, so it is no longer
-            // racing a queue that refills itself.
-            for (int attempt = 0; attempt < retryLimit && Volatile.Read(ref _sizeAdmissionQueued) == 0; attempt++)
+            // A failed CompareExchange means another thread committed in the meantime, so a retry never
+            // makes the decision less exact: every loss is another writer's progress, and the entry is
+            // only ever answered with "does not fit" or admitted. Spinning is right while the counter is
+            // merely warm, but a thread that has lost this many attempts is competing with writers that
+            // keep winning, so from there it backs off between attempts instead of holding the core. It
+            // still never blocks on another thread and never rejects an entry because it lost.
+            for (int attempt = 0; ; attempt++)
             {
-                bool? admitted = TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState);
-                if (admitted.HasValue)
+                if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
                 {
-                    return admitted.GetValueOrDefault();
+                    return admitted;
                 }
-            }
 
-            lock (_sizeLock)
-            {
-                Volatile.Write(ref _sizeAdmissionQueued, 1);
-                try
+                if (attempt >= attemptsBeforeBackoff)
                 {
-                    while (true)
+                    if (attempt < attemptsBeforeBackoff + 16)
                     {
-                        bool? admitted = TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState);
-                        if (admitted.HasValue)
-                        {
-                            return admitted.GetValueOrDefault();
-                        }
+                        Thread.SpinWait(4 << Math.Min(attempt - attemptsBeforeBackoff, 8));
                     }
-                }
-                finally
-                {
-                    Volatile.Write(ref _sizeAdmissionQueued, 0);
+                    else
+                    {
+                        Thread.Yield();
+                    }
                 }
             }
         }
@@ -612,8 +594,8 @@ namespace Microsoft.Extensions.Caching.Memory
         private static bool? TryUpdateCacheSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
         {
             // Read the tracked size for this attempt instead of carrying one over from an earlier one.
-            // A thread that waited on the lock can have missed removals in the meantime, and an over
-            // capacity answer has to be based on a size that is current when the answer is given.
+            // An over capacity answer has to be based on a size that is current when the answer is
+            // given, and a thread that backed off may have missed removals in the meantime.
             long sizeRead = coherentState.Size;
 
             // The capacity decision still accounts for the prior entry being replaced (its size is
