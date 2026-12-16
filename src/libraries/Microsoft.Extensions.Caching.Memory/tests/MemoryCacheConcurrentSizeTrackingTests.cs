@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -189,6 +190,50 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.Equal((long)EntryCount * EntrySize, cache.GetCurrentStatistics()!.CurrentEstimatedSize);
         }
 
+        // The queued path can also answer "does not fit", and with the retry limit at zero that answer
+        // is produced inside the lock. Nothing about it may depend on contention: the entry is refused
+        // with Capacity, the tracked size is untouched, and an entry that does fit is still admitted.
+        [ConditionalFact]
+        public void QueuedAdmission_RefusesEntryThatDoesNotFitAndAdmitsTheNextOne()
+        {
+            const int SizeLimit = 10;
+
+            using MemoryCache cache = new(new MemoryCacheOptions
+            {
+                SizeLimit = SizeLimit,
+                SizeAdmissionRetryLimit = 0
+            });
+
+            EvictionReason? refusedReason = null;
+            using ManualResetEventSlim callbackRan = new();
+            MemoryCacheEntryOptions oversized = new() { Size = SizeLimit + 1 };
+            oversized.PostEvictionCallbacks.Add(new PostEvictionCallbackRegistration
+            {
+                EvictionCallback = (_, _, reason, _) =>
+                {
+                    refusedReason = reason;
+                    callbackRan.Set();
+                },
+                State = null
+            });
+
+            cache.Set("too-big", "value", oversized);
+
+            // Eviction callbacks are dispatched to the thread pool, so the reason is read only once the
+            // callback has run.
+            Assert.True(callbackRan.Wait(TimeSpan.FromSeconds(10)));
+            Assert.Equal(EvictionReason.Capacity, refusedReason);
+            Assert.False(cache.TryGetValue("too-big", out _));
+            Assert.Equal(0, cache.Count);
+            Assert.Equal(0, cache.Size);
+
+            cache.Set("fits", "value", new MemoryCacheEntryOptions { Size = SizeLimit });
+
+            Assert.True(cache.TryGetValue("fits", out object? admitted));
+            Assert.Equal("value", admitted);
+            Assert.Equal(SizeLimit, cache.Size);
+        }
+
         // The same key from several threads, every admission through the queued path. A replace that is
         // admitted must leave the cache holding one entry of that size, and no Set may be reported as a
         // capacity eviction while the cache is far below its limit: a lost race is not a full cache.
@@ -200,7 +245,7 @@ namespace Microsoft.Extensions.Caching.Memory
             const int SetsPerThread = 2_000;
             const int EntrySize = 4;
 
-            long capacityEvictions = 0;
+            ConcurrentQueue<EvictionReason> evictionReasons = new();
 
             using MemoryCache cache = new(new MemoryCacheOptions
             {
@@ -210,14 +255,7 @@ namespace Microsoft.Extensions.Caching.Memory
             });
 
             MemoryCacheEntryOptions options = new() { Size = EntrySize };
-            options.RegisterPostEvictionCallback(
-                (_, _, reason, _) =>
-                {
-                    if (reason == EvictionReason.Capacity)
-                    {
-                        Interlocked.Increment(ref capacityEvictions);
-                    }
-                });
+            options.RegisterPostEvictionCallback((_, _, reason, _) => evictionReasons.Enqueue(reason));
 
             Task[] workers = new Task[ThreadCount];
             for (int t = 0; t < ThreadCount; t++)
@@ -236,11 +274,13 @@ namespace Microsoft.Extensions.Caching.Memory
 
             Task.WaitAll(workers);
 
-            Assert.Equal(0, capacityEvictions);
+            // The callbacks run on the thread pool, so they are not joined by waiting for the workers.
+            WaitForEvictionCallbacksToSettle(evictionReasons);
             Assert.Equal(1, cache.Count);
             Assert.True(cache.TryGetValue("key", out object? retained));
             Assert.IsType<(int, int)>(retained);
             Assert.Equal(EntrySize, cache.Size);
+            Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
         }
 
         // The same shape with the shipped retry limit, so the lock-free attempts and the handoff to the
@@ -255,7 +295,7 @@ namespace Microsoft.Extensions.Caching.Memory
             const int SetsPerThread = 2_000;
             const int EntrySize = 4;
 
-            long capacityEvictions = 0;
+            ConcurrentQueue<EvictionReason> evictionReasons = new();
 
             using MemoryCache cache = new(new MemoryCacheOptions
             {
@@ -264,14 +304,7 @@ namespace Microsoft.Extensions.Caching.Memory
             });
 
             MemoryCacheEntryOptions options = new() { Size = EntrySize };
-            options.RegisterPostEvictionCallback(
-                (_, _, reason, _) =>
-                {
-                    if (reason == EvictionReason.Capacity)
-                    {
-                        Interlocked.Increment(ref capacityEvictions);
-                    }
-                });
+            options.RegisterPostEvictionCallback((_, _, reason, _) => evictionReasons.Enqueue(reason));
 
             Task[] workers = new Task[Math.Min(Math.Max(4, Environment.ProcessorCount), 16)];
             for (int t = 0; t < workers.Length; t++)
@@ -290,9 +323,88 @@ namespace Microsoft.Extensions.Caching.Memory
 
             Task.WaitAll(workers);
 
-            Assert.Equal(0, capacityEvictions);
+            WaitForEvictionCallbacksToSettle(evictionReasons);
             Assert.Equal(KeyCount, cache.Count);
             Assert.Equal((long)KeyCount * EntrySize, cache.Size);
+            Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
+        }
+
+        // A queued admission must not answer "does not fit" from a size it read before it waited on the
+        // lock: with removals running alongside, that size can be obsolete by the time it gets in. Every
+        // insert here fits on its own and the limit is far above the working set, so a Capacity answer
+        // can only be that stale read.
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
+        [OuterLoop]
+        public void QueuedAdmission_WithConcurrentRemovals_NeverRefusesAnEntryThatFits()
+        {
+            const int KeyCount = 512;
+            const int EntrySize = 4;
+            const int SetsPerThread = 5_000;
+
+            ConcurrentQueue<EvictionReason> evictionReasons = new();
+            using MemoryCache cache = new(new MemoryCacheOptions
+            {
+                SizeLimit = (long)KeyCount * EntrySize * 64, // room for every key many times over
+                SizeAdmissionRetryLimit = 0,
+                TrackStatistics = true
+            });
+
+            MemoryCacheEntryOptions options = new() { Size = EntrySize };
+            options.RegisterPostEvictionCallback((_, _, reason, _) => evictionReasons.Enqueue(reason));
+
+            using CancellationTokenSource stop = new();
+            Task remover = Task.Factory.StartNew(
+                () =>
+                {
+                    int key = 0;
+                    while (!stop.IsCancellationRequested)
+                    {
+                        cache.Remove(key++ % KeyCount);
+                    }
+                },
+                TaskCreationOptions.LongRunning);
+
+            Task[] workers = new Task[Math.Min(Math.Max(4, Environment.ProcessorCount), 16)];
+            for (int t = 0; t < workers.Length; t++)
+            {
+                int threadId = t;
+                workers[t] = Task.Factory.StartNew(
+                    () =>
+                    {
+                        for (int i = 0; i < SetsPerThread; i++)
+                        {
+                            cache.Set((threadId * 7) + (i % KeyCount), i, options);
+                        }
+                    },
+                    TaskCreationOptions.LongRunning);
+            }
+
+            Task.WaitAll(workers);
+            stop.Cancel();
+            remover.Wait();
+
+            WaitForEvictionCallbacksToSettle(evictionReasons);
+            Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
+        }
+
+        // Eviction callbacks are dispatched to the thread pool, so a reason recorded straight after the
+        // workers finish can still be missing. Wait until the recorded reasons stop growing, and let the
+        // cache settle with them, before anything is asserted about them.
+        private static void WaitForEvictionCallbacksToSettle(ConcurrentQueue<EvictionReason> reasons)
+        {
+            int seen = -1;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                int count = reasons.Count;
+                if (count == seen)
+                {
+                    return;
+                }
+
+                seen = count;
+                Thread.Sleep(50);
+            }
         }
     }
 }

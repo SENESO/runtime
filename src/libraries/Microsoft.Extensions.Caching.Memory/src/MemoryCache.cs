@@ -567,7 +567,6 @@ namespace Microsoft.Extensions.Caching.Memory
             }
 
             long priorSize = priorEntry?.Size ?? 0;
-            long sizeRead = coherentState.Size;
             int retryLimit = _options.SizeAdmissionRetryLimit;
 
             // A failed CompareExchange means another thread committed in the meantime, so a retry
@@ -578,7 +577,7 @@ namespace Microsoft.Extensions.Caching.Memory
             // racing a queue that refills itself.
             for (int attempt = 0; attempt < retryLimit && Volatile.Read(ref _sizeAdmissionQueued) == 0; attempt++)
             {
-                bool? admitted = TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState, ref sizeRead);
+                bool? admitted = TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState);
                 if (admitted.HasValue)
                 {
                     return admitted.GetValueOrDefault();
@@ -592,7 +591,7 @@ namespace Microsoft.Extensions.Caching.Memory
                 {
                     while (true)
                     {
-                        bool? admitted = TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState, ref sizeRead);
+                        bool? admitted = TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState);
                         if (admitted.HasValue)
                         {
                             return admitted.GetValueOrDefault();
@@ -610,8 +609,13 @@ namespace Microsoft.Extensions.Caching.Memory
         /// Makes one attempt at admitting <paramref name="entry"/>. Returns
         /// <see langword="null" /> when another thread committed first and the caller has to retry.
         /// </summary>
-        private static bool? TryUpdateCacheSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState, ref long sizeRead)
+        private static bool? TryUpdateCacheSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
         {
+            // Read the tracked size for this attempt instead of carrying one over from an earlier one.
+            // A thread that waited on the lock can have missed removals in the meantime, and an over
+            // capacity answer has to be based on a size that is current when the answer is given.
+            long sizeRead = coherentState.Size;
+
             // The capacity decision still accounts for the prior entry being replaced (its size is
             // freed by the replace), so a same-or-smaller replacement at the size limit is admitted.
             // However, only the new entry's size is committed to CacheSize here. The prior entry's
@@ -634,7 +638,6 @@ namespace Microsoft.Extensions.Caching.Memory
                 return false;
             }
 
-            sizeRead = original;
             return null;
         }
 
