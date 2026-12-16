@@ -33,6 +33,14 @@ namespace Microsoft.Extensions.Caching.Memory
         internal long SizeLimitValue => _sizeLimit;
 
         /// <summary>
+        /// How many CompareExchange attempts a size admission makes before it queues on the cache's
+        /// size lock. Four comes from a sweep of values on a contended multi-core machine: it stops a
+        /// thread that has clearly lost the race from spinning, without queueing every thread that
+        /// merely collides once. Tests set it to zero to send every admission through the queued path.
+        /// </summary>
+        internal int SizeAdmissionRetryLimit { get; set; } = 4;
+
+        /// <summary>
         /// Gets or sets the maximum size of the cache.
         /// </summary>
         /// <remarks>
