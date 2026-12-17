@@ -28,6 +28,10 @@ namespace Microsoft.Extensions.Caching.Memory
 
         private readonly MemoryCacheOptions _options;
 
+        // Only taken by a thread that has already lost the lock free race many times, and only for the
+        // commit itself. See UpdateCacheSizeExceedsCapacity.
+        private readonly object _admissionLock = new object();
+
         private readonly List<Stats>? _allStats;
         private long _accumulatedHits;
         private long _accumulatedMisses;
@@ -564,27 +568,72 @@ namespace Microsoft.Extensions.Caching.Memory
             // makes the decision less exact: every loss is another writer's progress, and the entry is
             // only ever answered with "does not fit" or admitted. Spinning is right while the counter is
             // merely warm, but a thread that has lost this many attempts is competing with writers that
-            // keep winning, so from there it backs off between attempts instead of holding the core. It
-            // still never blocks on another thread and never rejects an entry because it lost.
+            // keep winning, so from there it backs off instead of holding the core, and if it keeps losing
+            // it stops competing altogether and waits for the admission lock. It still never blocks on
+            // another thread for the length of that thread's work and never rejects an entry because it
+            // lost.
+            bool escalated = false;
+
             for (int attempt = 0; ; attempt++)
             {
-                if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
+                if (!escalated)
                 {
-                    return admitted;
-                }
-
-                if (attempt >= attemptsBeforeBackoff)
-                {
-                    if (attempt < attemptsBeforeBackoff + 16)
+                    if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
                     {
-                        Thread.SpinWait(4 << Math.Min(attempt - attemptsBeforeBackoff, 8));
+                        return admitted;
                     }
-                    else
+
+                    if (attempt < attemptsBeforeBackoff)
+                    {
+                        continue;
+                    }
+
+                    int sinceBudget = attempt - attemptsBeforeBackoff;
+                    if (sinceBudget < 16)
+                    {
+                        Thread.SpinWait(4 << Math.Min(sinceBudget, 8));
+                        continue;
+                    }
+
+                    if (sinceBudget < 48)
                     {
                         Thread.Yield();
+                        continue;
                     }
+
+                    escalated = true;
+                }
+
+                if (TryCommitUnderAdmissionLock(entry, priorSize, sizeLimit, coherentState) is bool committed)
+                {
+                    return committed;
                 }
             }
+        }
+
+        // A thread that has lost this many times stops competing for the counter and waits for the
+        // admission lock instead, which bounds how long it waits: the threads that reach here are
+        // serialized with each other, so the only competition left is the lock free fast path, and every
+        // loss to it is another writer's commit. Threads that never lose never touch the lock. It is held
+        // for the compare exchange only, never across a call into user code and never while taking another
+        // lock, so nothing can deadlock on it.
+        private bool? TryCommitUnderAdmissionLock(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
+        {
+            lock (_admissionLock)
+            {
+                for (int attempt = 0; attempt < 1024; attempt++)
+                {
+                    if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
+                    {
+                        return admitted;
+                    }
+
+                    Thread.SpinWait(16);
+                }
+            }
+
+            // Give the lock up rather than hold it while the fast path keeps winning, and try again.
+            return null;
         }
 
         /// <summary>
