@@ -537,6 +537,29 @@ namespace Microsoft.Extensions.Caching.Memory
             }
         }
 
+        // The admission gate. A thread whose lock free attempts have not won takes it with a
+        // compare-exchange, makes one attempt while no other thread is committing, and releases it.
+        // Zero is free, one is held; the same shape as lockFlag below, which guards compaction.
+        private int _admissionGate;
+
+        /// <summary>
+        /// The result of one attempt at admitting an entry against the size limit.
+        /// </summary>
+        private enum SizeAdmissionResult
+        {
+            /// <summary>The entry fits, and its size is committed to the running total.</summary>
+            Committed,
+
+            /// <summary>The entry does not fit within the size limit, and nothing was committed.</summary>
+            DoesNotFit,
+
+            /// <summary>
+            /// Another thread committed in the meantime, so this attempt made no decision at all. It is
+            /// not an answer: the caller re-attempts it, and it never reaches the capacity path.
+            /// </summary>
+            CouldNotCommit,
+        }
+
         /// <summary>
         /// Determines if increasing the cache size by the size of the
         /// entry would cause it to exceed any size limit on the cache, and commits the size of the
@@ -544,11 +567,13 @@ namespace Microsoft.Extensions.Caching.Memory
         /// </summary>
         /// <returns>
         /// <see langword="true" /> only when the entry does not fit;
-        /// <see langword="false" /> once its size has been committed. Losing a race with another
-        /// writer is never reported as an over capacity answer: the caller keeps attempting until the
-        /// entry is either admitted or shown not to fit, giving the core up between attempts so that a
-        /// thread that cannot win stops competing with the ones that can.
+        /// <see langword="false" /> once its size has been committed.
         /// </returns>
+        /// <remarks>
+        /// This is the only caller of <see cref="TryUpdateCacheSize"/>, and it is where the third answer
+        /// is handled: a lost race re-attempts, so contention can never be turned into a capacity
+        /// decision, and <see cref="SetEntry"/> keeps exactly the two answers it had before.
+        /// </remarks>
         private bool UpdateCacheSizeExceedsCapacity(CacheEntry entry, CacheEntry? priorEntry, CoherentState coherentState)
         {
             long sizeLimit = _options.SizeLimitValue;
@@ -560,43 +585,101 @@ namespace Microsoft.Extensions.Caching.Memory
             long priorSize = priorEntry?.Size ?? 0;
             int attemptsBeforeBackoff = _options.SizeAdmissionRetryLimit;
 
-            // A failed CompareExchange means another thread committed in the meantime, so a retry never
-            // makes the decision less exact: every loss is another writer's progress, and the entry is
-            // only ever answered with "does not fit" or admitted. Spinning is right while the counter is
-            // merely warm, but a thread that has lost this many attempts is competing with writers that
-            // keep winning, so from there it backs off between attempts instead of holding the core. It
-            // still never blocks on another thread and never rejects an entry because it lost.
             for (int attempt = 0; ; attempt++)
             {
-                if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
+                SizeAdmissionResult result = TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState);
+
+                if (result != SizeAdmissionResult.CouldNotCommit)
                 {
-                    return admitted;
+                    return result == SizeAdmissionResult.DoesNotFit;
                 }
 
-                if (attempt >= attemptsBeforeBackoff)
+                // A failed CompareExchange means another thread committed in the meantime, so a retry
+                // never makes the decision less exact: every loss is another writer's progress, and the
+                // entry is only ever answered with "does not fit" or admitted.
+                if (attempt < attemptsBeforeBackoff)
                 {
-                    if (attempt < attemptsBeforeBackoff + 16)
+                    continue;
+                }
+
+                // A thread that has lost this many attempts is competing with writers that keep winning,
+                // so from here it stops spinning on the counter. Spinning is right while the counter is
+                // merely warm.
+                int attemptsSinceBudget = attempt - attemptsBeforeBackoff;
+                if (attemptsSinceBudget < 16)
+                {
+                    Thread.SpinWait(4 << Math.Min(attemptsSinceBudget, 8));
+                    continue;
+                }
+
+                // The spin budget is spent and the lock free path has not been won, so escalate to the
+                // gate: one attempt is made while every other thread's attempt answers CouldNotCommit
+                // without touching the counter, and then the gate is released.
+                //
+                // The gate is what makes the escalation bound anything. A lock alone would not: threads
+                // that are still committing lock free would keep beating the thread that holds it, and
+                // the holder would be no closer to committing than before it took the lock.
+                //
+                // A thread that takes the gate can still be beaten by a writer that was already past the
+                // gate check when the gate was taken, but each of those writers then leaves the path, so
+                // the number of competitors is bounded. Losing here releases the gate and comes back
+                // around, and the loop only exits on a decision.
+                if (Interlocked.CompareExchange(ref _admissionGate, 1, 0) == 0)
+                {
+                    try
                     {
-                        Thread.SpinWait(4 << Math.Min(attempt - attemptsBeforeBackoff, 8));
+                        result = TryCommitSize(entry, priorSize, sizeLimit, coherentState);
                     }
-                    else
+                    finally
                     {
-                        Thread.Yield();
+                        Volatile.Write(ref _admissionGate, 0); // Release the gate
                     }
+
+                    if (result != SizeAdmissionResult.CouldNotCommit)
+                    {
+                        return result == SizeAdmissionResult.DoesNotFit;
+                    }
+                }
+                else
+                {
+                    // Another thread holds the gate and is committing right now, so this thread gives the
+                    // core up instead of competing with it.
+                    Thread.Yield();
                 }
             }
         }
 
         /// <summary>
-        /// Makes one attempt at admitting <paramref name="entry"/>. Returns
-        /// <see langword="null" /> when another thread committed first and the caller has to retry.
+        /// Makes one lock free attempt at admitting <paramref name="entry"/>.
         /// </summary>
-        private static bool? TryUpdateCacheSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
+        private SizeAdmissionResult TryUpdateCacheSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
+        {
+            // While the gate is held, a lock free attempt makes no attempt at all. This is the half of
+            // the gate that bounds the escalation: without it the gate holder would still be racing the
+            // threads that skip the gate.
+            if (Volatile.Read(ref _admissionGate) != 0)
+            {
+                return SizeAdmissionResult.CouldNotCommit;
+            }
+
+            return TryCommitSize(entry, priorSize, sizeLimit, coherentState);
+        }
+
+        /// <summary>
+        /// Reads the running size, decides against it, and commits the entry's size with a single
+        /// compare-exchange.
+        /// </summary>
+        private SizeAdmissionResult TryCommitSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
         {
             // Read the tracked size for this attempt instead of carrying one over from an earlier one.
             // An over capacity answer has to be based on a size that is current when the answer is
             // given, and a thread that backed off may have missed removals in the meantime.
             long sizeRead = coherentState.Size;
+
+            // Test seam, see MemoryCacheOptions.AdmissionRaceHook. It runs between the read above and
+            // the commit below, which is the only window in which another writer can make this attempt
+            // lose, so a test can place the loss deterministically instead of waiting for a collision.
+            _options.AdmissionRaceHook?.Invoke();
 
             // The capacity decision still accounts for the prior entry being replaced (its size is
             // freed by the replace), so a same-or-smaller replacement at the size limit is admitted.
@@ -609,19 +692,25 @@ namespace Microsoft.Extensions.Caching.Memory
 
             if ((ulong)sizeAfterReplace > (ulong)sizeLimit)
             {
-                // Exceeds the limit (or overflow); return true without updating the cache size.
-                return true;
+                // Exceeds the limit (or overflow); return without updating the cache size.
+                return SizeAdmissionResult.DoesNotFit;
             }
 
             long committedSize = sizeRead + entry.Size;
             long original = Interlocked.CompareExchange(ref coherentState.CacheSize, committedSize, sizeRead);
             if (sizeRead == original)
             {
-                return false;
+                return SizeAdmissionResult.Committed;
             }
 
-            return null;
+            return SizeAdmissionResult.CouldNotCommit;
         }
+
+        /// <summary>
+        /// Whether the admission gate is currently held, for tests that have to know which attempt they
+        /// are looking at.
+        /// </summary>
+        internal bool IsAdmissionGateHeld => Volatile.Read(ref _admissionGate) != 0;
 
         private int lockFlag;
 

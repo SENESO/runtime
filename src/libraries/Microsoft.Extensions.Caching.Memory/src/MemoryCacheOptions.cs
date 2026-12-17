@@ -42,6 +42,14 @@ namespace Microsoft.Extensions.Caching.Memory
         internal int SizeAdmissionRetryLimit { get; set; } = 4;
 
         /// <summary>
+        /// Test seam, and the only way a test can place a lost admission deterministically. It runs
+        /// inside an admission attempt between the running size being read and the compare-exchange that
+        /// commits it, so a hook that commits another write makes that attempt lose for certain. Product
+        /// code never sets it.
+        /// </summary>
+        internal Action? AdmissionRaceHook { get; set; }
+
+        /// <summary>
         /// Gets or sets the maximum size of the cache.
         /// </summary>
         /// <remarks>

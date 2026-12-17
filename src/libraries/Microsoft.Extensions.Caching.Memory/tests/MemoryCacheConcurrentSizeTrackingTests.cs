@@ -374,6 +374,142 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
         }
 
+        // A lost compare-exchange is not a decision. The loss is placed deterministically by the test
+        // seam, which commits another write between this attempt's size read and its compare-exchange,
+        // so the path is covered without waiting for a real collision. The entry must be admitted, and
+        // nothing may be reported as a capacity eviction.
+        [ConditionalFact]
+        public void GatedAdmission_LostRaceIsRetriedInsteadOfReportedAsDoesNotFit()
+        {
+            const int SizeLimit = 100;
+
+            MemoryCacheOptions options = new()
+            {
+                SizeLimit = SizeLimit,
+                SizeAdmissionRetryLimit = 0
+            };
+
+            using MemoryCache cache = new(options);
+
+            bool lost = false;
+            options.AdmissionRaceHook = () =>
+            {
+                if (lost || cache.IsAdmissionGateHeld)
+                {
+                    return;
+                }
+
+                lost = true;
+                cache.Set("noise", "value", new MemoryCacheEntryOptions { Size = 10 });
+            };
+
+            cache.Set("key", "value", new MemoryCacheEntryOptions { Size = 10 });
+
+            Assert.True(lost, "the test seam did not fire, so no attempt was made to lose");
+            Assert.True(cache.TryGetValue("key", out object? admitted));
+            Assert.Equal("value", admitted);
+            Assert.Equal(20, cache.Size);
+        }
+
+        // Losing more attempts than the spin budget allows has to escalate to the admission gate rather
+        // than give up, and the escalated attempt has to run while the gate is held. The hook records
+        // whether it was called with the gate held, and forces a loss on every lock free attempt before
+        // that, so the escalation is reached deterministically.
+        [ConditionalFact]
+        public void GatedAdmission_RepeatedLossesEscalateToTheGateAndStillAdmit()
+        {
+            const int SizeLimit = 1_000;
+
+            MemoryCacheOptions options = new()
+            {
+                SizeLimit = SizeLimit,
+                SizeAdmissionRetryLimit = 0
+            };
+
+            using MemoryCache cache = new(options);
+
+            int remainingLosses = 40; // more than the spin budget, so the escalation is reached
+            int noise = 0;
+            bool inHook = false;
+            bool observedGateHeld = false;
+
+            options.AdmissionRaceHook = () =>
+            {
+                if (cache.IsAdmissionGateHeld)
+                {
+                    observedGateHeld = true;
+                    return;
+                }
+
+                if (inHook || remainingLosses <= 0)
+                {
+                    return;
+                }
+
+                remainingLosses--;
+                inHook = true;
+                try
+                {
+                    cache.Set("noise" + noise++, "value", new MemoryCacheEntryOptions { Size = 1 });
+                }
+                finally
+                {
+                    inHook = false;
+                }
+            };
+
+            cache.Set("key", "value", new MemoryCacheEntryOptions { Size = 1 });
+
+            Assert.True(observedGateHeld, "the escalated attempt did not run with the admission gate held");
+            Assert.True(cache.TryGetValue("key", out object? admitted));
+            Assert.Equal("value", admitted);
+            Assert.Equal(noise + 1L, cache.Size);
+        }
+
+        // The answer that is a decision is untouched by the third one: an entry that does not fit is
+        // still refused, and the total is left exactly as it was.
+        [ConditionalFact]
+        public void GatedAdmission_CompensatesNothingWhenTheEntryDoesNotFit()
+        {
+            const int SizeLimit = 10;
+
+            using MemoryCache cache = new(new MemoryCacheOptions
+            {
+                SizeLimit = SizeLimit,
+                SizeAdmissionRetryLimit = 0
+            });
+
+            cache.Set("resident", "value", new MemoryCacheEntryOptions { Size = 6 });
+            cache.Set("too-big", "value", new MemoryCacheEntryOptions { Size = SizeLimit });
+
+            Assert.False(cache.TryGetValue("too-big", out _));
+            Assert.Equal(6, cache.Size);
+            Assert.True(cache.TryGetValue("resident", out object? resident));
+            Assert.Equal("value", resident);
+        }
+
+        // A replacement that fits once the entry it replaces is accounted for is admitted, and the
+        // tracked size ends up as the new entry's size alone.
+        [ConditionalFact]
+        public void GatedAdmission_ReplacementThatFitsAtTheLimitIsAdmitted()
+        {
+            const int SizeLimit = 10;
+
+            using MemoryCache cache = new(new MemoryCacheOptions
+            {
+                SizeLimit = SizeLimit,
+                SizeAdmissionRetryLimit = 0
+            });
+
+            cache.Set("key", "first", new MemoryCacheEntryOptions { Size = 6 });
+            cache.Set("key", "second", new MemoryCacheEntryOptions { Size = 5 });
+
+            Assert.True(cache.TryGetValue("key", out object? value));
+            Assert.Equal("second", value);
+            Assert.Equal(5, cache.Size);
+            Assert.Equal(1, cache.Count);
+        }
+
         // Eviction callbacks are dispatched to the thread pool, so a reason recorded straight after the
         // workers finish can still be missing. Wait until the recorded reasons stop growing, and let the
         // cache settle with them, before anything is asserted about them.
