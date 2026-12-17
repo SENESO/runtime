@@ -42,6 +42,13 @@ namespace Microsoft.Extensions.Caching.Memory
         internal int SizeAdmissionRetryLimit { get; set; } = 4;
 
         /// <summary>
+        /// Gets or sets how many admission attempts report a lost race before the attempt is really made.
+        /// Test only: it makes the retry and the gate reachable without depending on a collision between
+        /// threads actually happening.
+        /// </summary>
+        internal int SizeAdmissionSimulatedLosses { get; set; }
+
+        /// <summary>
         /// Gets or sets the maximum size of the cache.
         /// </summary>
         /// <remarks>

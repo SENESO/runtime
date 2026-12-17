@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -159,6 +160,77 @@ namespace Microsoft.Extensions.Caching.Memory
 
             Assert.Equal(threadCount * EntriesPerThread, cache.Count);
             Assert.Equal(expectedSize, cache.GetCurrentStatistics()!.CurrentEstimatedSize);
+        }
+
+        // A lost race has to be a separate answer from "does not fit", and it has to be retried rather
+        // than turned into an eviction. Simulated losses make that state reachable without a collision
+        // having to happen: every attempt reports a loss until the count runs out.
+        [ConditionalFact]
+        public void LostRace_IsRetriedAndAdmitsTheEntry()
+        {
+            using MemoryCache cache = new(new MemoryCacheOptions
+            {
+                SizeLimit = 10,
+                SizeAdmissionRetryLimit = 0,
+                SizeAdmissionSimulatedLosses = 2
+            });
+
+            cache.Set("key", "value", new MemoryCacheEntryOptions { Size = 1 });
+
+            Assert.True(cache.TryGetValue("key", out object? admitted));
+            Assert.Equal("value", admitted);
+            Assert.Equal(1, cache.Count);
+            Assert.Equal(1, cache.Size);
+        }
+
+        // Once the backoff budget is spent the thread admits under the gate, so this covers that path as
+        // well: with more simulated losses than the budget can burn through, the only way the entry can be
+        // admitted is after the budget expired, which is where the gate takes over.
+        [ConditionalFact]
+        public void LostRace_AdmitsUnderTheGateAfterTheBudget()
+        {
+            using MemoryCache cache = new(new MemoryCacheOptions
+            {
+                SizeLimit = 10,
+                SizeAdmissionRetryLimit = 0,
+                SizeAdmissionSimulatedLosses = 100_000
+            });
+
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            cache.Set("key", "value", new MemoryCacheEntryOptions { Size = 1 });
+            stopwatch.Stop();
+
+            Assert.True(cache.TryGetValue("key", out object? admitted));
+            Assert.Equal("value", admitted);
+            Assert.Equal(1, cache.Size);
+            Assert.True(stopwatch.Elapsed >= TimeSpan.FromMilliseconds(0.02), $"the backoff budget was not spent: {stopwatch.Elapsed}");
+        }
+
+        // The gate must not admit an entry that genuinely does not fit, and it must answer that from the
+        // size it reads under the gate rather than from the attempts that lost before it.
+        [ConditionalFact]
+        public void LostRace_StillRefusesAnEntryThatDoesNotFit()
+        {
+            const int SizeLimit = 10;
+
+            using MemoryCache cache = new(new MemoryCacheOptions
+            {
+                SizeLimit = SizeLimit,
+                SizeAdmissionRetryLimit = 0,
+                SizeAdmissionSimulatedLosses = 100_000
+            });
+
+            cache.Set("too-big", "value", new MemoryCacheEntryOptions { Size = SizeLimit + 1 });
+
+            Assert.False(cache.TryGetValue("too-big", out _));
+            Assert.Equal(0, cache.Count);
+            Assert.Equal(0, cache.Size);
+
+            cache.Set("fits", "value", new MemoryCacheEntryOptions { Size = SizeLimit });
+
+            Assert.True(cache.TryGetValue("fits", out object? admitted));
+            Assert.Equal("value", admitted);
+            Assert.Equal(SizeLimit, cache.Size);
         }
 
         // A retry limit of zero makes every admission back off from its first lost attempt, so the

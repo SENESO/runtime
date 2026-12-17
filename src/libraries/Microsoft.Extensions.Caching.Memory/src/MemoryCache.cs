@@ -28,15 +28,14 @@ namespace Microsoft.Extensions.Caching.Memory
 
         private readonly MemoryCacheOptions _options;
 
-        // Only taken by a thread that has already lost the lock free race many times, and only for the
-        // commit itself. See UpdateCacheSizeExceedsCapacity.
-        private readonly object _admissionLock = new object();
+        // Set while a thread that has exhausted its backoff budget is admitting an entry, which keeps new
+        // writers out of the lock free path so that the ones it can still lose to are finite. Held for
+        // compare exchanges only. See AdmitSizeUnderGate.
+        private int _admissionGate;
 
-        // How long a Set that keeps losing the size race competes before it stops and waits for the
-        // admission lock instead. It is a budget in time rather than a count of attempts on purpose: the
-        // same number of attempts costs several times more on a narrow core than on a wide one, so an
-        // attempt count tuned on one machine is a regression on another. The first quarter of the budget
-        // is spent spinning and the rest yielding, so the thread still gives the core up when it should.
+        // How long a Set that keeps losing the size race competes before it takes the gate. A budget in
+        // time rather than in attempts, because the same number of attempts costs several times more on a
+        // narrow core than on a wide one. The first quarter of it is spent spinning and the rest yielding.
         private static readonly long s_admissionWaitTicks = Stopwatch.Frequency / 50_000; // 20 us
         private static readonly long s_admissionSpinTicks = Stopwatch.Frequency / 200_000; // 5 us
 
@@ -181,7 +180,7 @@ namespace Microsoft.Extensions.Caching.Memory
                     coherentState.RemoveEntry(priorEntry, _options);
                 }
             }
-            else if (!UpdateCacheSizeExceedsCapacity(entry, priorEntry, coherentState))
+            else if (AdmitSize(entry, priorEntry, coherentState) == SizeAdmission.Fits)
             {
                 bool entryAdded;
                 if (priorEntry == null)
@@ -201,7 +200,7 @@ namespace Microsoft.Extensions.Caching.Memory
                             // The prior entry was atomically replaced by this entry via TryUpdate, so
                             // no other path can also remove (and decrement) it. Decrement its size here
                             // exactly once, tied to the swap we performed. Doing this speculatively
-                            // inside UpdateCacheSizeExceedsCapacity (before the swap) races with a
+                            // inside AdmitSize (before the swap) races with a
                             // concurrent RemoveEntry of the prior entry and double-counts the decrement,
                             // drifting CacheSize negative and permanently blocking all future inserts.
                             Interlocked.Add(ref coherentState.CacheSize, -priorEntry.Size);
@@ -561,102 +560,112 @@ namespace Microsoft.Extensions.Caching.Memory
         /// entry is either admitted or shown not to fit, giving the core up between attempts so that a
         /// thread that cannot win stops competing with the ones that can.
         /// </returns>
-        private bool UpdateCacheSizeExceedsCapacity(CacheEntry entry, CacheEntry? priorEntry, CoherentState coherentState)
+        /// <summary>
+        /// Decides whether <paramref name="entry"/> may be admitted and, if it may, commits its size.
+        /// Returns <see cref="SizeAdmission.DoesNotFit"/> only when the entry genuinely does not fit;
+        /// losing the race to another writer is not an answer and is retried instead, so contention
+        /// never turns into an eviction.
+        /// </summary>
+        private SizeAdmission AdmitSize(CacheEntry entry, CacheEntry? priorEntry, CoherentState coherentState)
         {
             long sizeLimit = _options.SizeLimitValue;
             if (sizeLimit < 0)
             {
-                return false;
+                return SizeAdmission.Fits;
             }
 
             long priorSize = priorEntry?.Size ?? 0;
             int attemptsBeforeBackoff = _options.SizeAdmissionRetryLimit;
 
-            // A failed CompareExchange means another thread committed in the meantime, so a retry never
-            // makes the decision less exact: every loss is another writer's progress, and the entry is
-            // only ever answered with "does not fit" or admitted. Spinning is right while the counter is
-            // merely warm, but a thread that has lost this many attempts is competing with writers that
-            // keep winning, so from there it backs off instead of holding the core, and once it has spent
-            // its wait budget backing off it stops competing altogether and waits for the admission lock.
-            // The budget is what keeps the wait bounded on a machine whose attempts are expensive, and
-            // it never rejects an entry because the thread lost.
-            bool escalated = false;
-            long startedWaiting = 0;
-
-            for (int attempt = 0; ; attempt++)
+            // A thread that finds the gate closed stays out of the lock free path, so the writers that can
+            // still commit are the ones already inside it. See the gate below.
+            if (Volatile.Read(ref _admissionGate) == 0)
             {
-                if (!escalated)
+                // Losing a compare exchange means another thread committed in the meantime, so a retry
+                // never makes the decision less exact: every loss is another writer's progress. The first
+                // few attempts are made back to back, because a counter that is merely warm is not a
+                // reason to give the core up.
+                for (int attempt = 0; attempt < attemptsBeforeBackoff; attempt++)
                 {
-                    if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
+                    SizeAdmission admission = TryAdmitSize(entry, priorSize, sizeLimit, coherentState);
+                    if (admission != SizeAdmission.LostRace)
                     {
-                        return admitted;
+                        return admission;
+                    }
+                }
+
+                // Past that the thread is competing with writers that keep winning, so it backs off
+                // between attempts instead of holding the core. The budget is in time rather than in
+                // attempts because the same number of attempts costs several times more on a narrow core
+                // than on a wide one, and the wait a Set is allowed to spend here is a latency, not a
+                // count. The first quarter of it is spent spinning and the rest yielding.
+                long startedWaiting = Stopwatch.GetTimestamp();
+                while (true)
+                {
+                    SizeAdmission admission = TryAdmitSize(entry, priorSize, sizeLimit, coherentState);
+                    if (admission != SizeAdmission.LostRace)
+                    {
+                        return admission;
                     }
 
-                    if (attempt < attemptsBeforeBackoff)
-                    {
-                        continue;
-                    }
-
-                    long now = Stopwatch.GetTimestamp();
-                    if (startedWaiting == 0)
-                    {
-                        startedWaiting = now;
-                    }
-
-                    long waited = now - startedWaiting;
+                    long waited = Stopwatch.GetTimestamp() - startedWaiting;
                     if (waited >= s_admissionWaitTicks)
                     {
-                        escalated = true;
+                        break;
                     }
-                    else if (waited < s_admissionSpinTicks)
+
+                    if (waited < s_admissionSpinTicks)
                     {
-                        Thread.SpinWait(4 << Math.Min(attempt - attemptsBeforeBackoff, 8));
-                        continue;
+                        Thread.SpinWait(16);
                     }
                     else
                     {
                         Thread.Yield();
-                        continue;
                     }
-                }
-
-                if (TryCommitUnderAdmissionLock(entry, priorSize, sizeLimit, coherentState) is bool committed)
-                {
-                    return committed;
-                }
-            }
-        }
-
-        // A thread that has lost this many times stops competing for the counter and waits for the
-        // admission lock instead, which bounds how long it waits: the threads that reach here are
-        // serialized with each other, so the only competition left is the lock free fast path, and every
-        // loss to it is another writer's commit. Threads that never lose never touch the lock. It is held
-        // for the compare exchange only, never across a call into user code and never while taking another
-        // lock, so nothing can deadlock on it.
-        private bool? TryCommitUnderAdmissionLock(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
-        {
-            lock (_admissionLock)
-            {
-                for (int attempt = 0; attempt < 1024; attempt++)
-                {
-                    if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
-                    {
-                        return admitted;
-                    }
-
-                    Thread.SpinWait(16);
                 }
             }
 
-            // Give the lock up rather than hold it while the fast path keeps winning, and try again.
-            return null;
+            return AdmitSizeUnderGate(entry, priorSize, sizeLimit, coherentState);
         }
 
         /// <summary>
-        /// Makes one attempt at admitting <paramref name="entry"/>. Returns
-        /// <see langword="null" /> when another thread committed first and the caller has to retry.
+        /// Takes the admission gate and retries until the entry is answered. Closing the gate keeps new
+        /// writers out of the lock free path, so the only threads that can still win a compare exchange are
+        /// the ones that were already inside it. There are finitely many of those and each of them commits
+        /// at most once more before it leaves, which is what makes this terminate; without the gate the
+        /// holder could lose to an endless stream of new writers and the wait would not be bounded by
+        /// anything. The gate is held for compare exchanges only: no call into user code, no other lock
+        /// taken while holding it, and it is released in a finally, so nothing can deadlock on it. Threads
+        /// waiting for it yield rather than spin, so a holder that is descheduled does not pin the cores.
         /// </summary>
-        private static bool? TryUpdateCacheSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
+        private SizeAdmission AdmitSizeUnderGate(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
+        {
+            while (Interlocked.CompareExchange(ref _admissionGate, 1, 0) != 0)
+            {
+                Thread.Yield();
+            }
+
+            try
+            {
+                while (true)
+                {
+                    SizeAdmission admission = TryAdmitSize(entry, priorSize, sizeLimit, coherentState);
+                    if (admission != SizeAdmission.LostRace)
+                    {
+                        return admission;
+                    }
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _admissionGate, 0);
+            }
+        }
+
+        /// <summary>
+        /// Makes one attempt at admitting <paramref name="entry"/>.
+        /// </summary>
+        private SizeAdmission TryAdmitSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
         {
             // Read the tracked size for this attempt instead of carrying one over from an earlier one.
             // An over capacity answer has to be based on a size that is current when the answer is
@@ -674,21 +683,45 @@ namespace Microsoft.Extensions.Caching.Memory
 
             if ((ulong)sizeAfterReplace > (ulong)sizeLimit)
             {
-                // Exceeds the limit (or overflow); return true without updating the cache size.
-                return true;
+                // Exceeds the limit (or overflow); return without updating the cache size.
+                return SizeAdmission.DoesNotFit;
+            }
+
+            int simulatedLosses = _options.SizeAdmissionSimulatedLosses;
+            if (simulatedLosses > 0)
+            {
+                // Test only: makes the lost race path reachable without depending on a collision.
+                _options.SizeAdmissionSimulatedLosses = simulatedLosses - 1;
+                return SizeAdmission.LostRace;
             }
 
             long committedSize = sizeRead + entry.Size;
             long original = Interlocked.CompareExchange(ref coherentState.CacheSize, committedSize, sizeRead);
-            if (sizeRead == original)
+            if (sizeRead != original)
             {
-                return false;
+                return SizeAdmission.LostRace;
             }
 
-            return null;
+            return SizeAdmission.Fits;
         }
 
         private int lockFlag;
+
+        /// <summary>
+        /// The answer of a single admission attempt. Losing the race is a separate answer from the entry
+        /// not fitting, because only the second one means the cache is full.
+        /// </summary>
+        private enum SizeAdmission
+        {
+            /// <summary>The entry fits and its size has been committed.</summary>
+            Fits,
+
+            /// <summary>The entry does not fit under the size limit.</summary>
+            DoesNotFit,
+
+            /// <summary>Another thread committed a size first, so the attempt has to be made again.</summary>
+            LostRace,
+        }
 
         private void TriggerOvercapacityCompaction()
         {
