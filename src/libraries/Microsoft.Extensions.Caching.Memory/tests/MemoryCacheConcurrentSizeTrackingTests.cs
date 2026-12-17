@@ -161,12 +161,11 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.Equal(expectedSize, cache.GetCurrentStatistics()!.CurrentEstimatedSize);
         }
 
-        // A retry limit of zero makes every admission back off from its first lost attempt, so the
-        // path a Set takes once it is contending is covered without relying on a collision to happen.
         // The working set is far below the limit, so nothing may be rejected, and the tracked size has
-        // to match the sum of the entry sizes exactly.
+        // to match the sum of the entry sizes exactly. Every Set takes the same path here, because
+        // admission no longer has a contended path to take.
         [ConditionalFact]
-        public void BackoffAdmission_AdmitsEveryEntryAndTracksSizeExactly()
+        public void Admission_AdmitsEveryEntryAndTracksSizeExactly()
         {
             const int EntryCount = 10_000;
             const int EntrySize = 8;
@@ -174,7 +173,6 @@ namespace Microsoft.Extensions.Caching.Memory
             using MemoryCache cache = new(new MemoryCacheOptions
             {
                 SizeLimit = (long)EntryCount * EntrySize * 2,
-                SizeAdmissionRetryLimit = 0,
                 TrackStatistics = true
             });
 
@@ -190,19 +188,17 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.Equal((long)EntryCount * EntrySize, cache.GetCurrentStatistics()!.CurrentEstimatedSize);
         }
 
-        // The admission can also answer "does not fit", and with the retry limit at zero that answer is
-        // produced from a thread that backs off between attempts. Nothing about it may depend on
+        // The admission can also answer "does not fit". Nothing about that answer may depend on
         // contention: the entry is refused with Capacity, the tracked size is untouched, and an entry
         // that does fit is still admitted.
         [ConditionalFact]
-        public void BackoffAdmission_RefusesEntryThatDoesNotFitAndAdmitsTheNextOne()
+        public void Admission_RefusesEntryThatDoesNotFitAndAdmitsTheNextOne()
         {
             const int SizeLimit = 10;
 
             using MemoryCache cache = new(new MemoryCacheOptions
             {
                 SizeLimit = SizeLimit,
-                SizeAdmissionRetryLimit = 0
             });
 
             // The refusal is asserted on the cache state rather than on the post-eviction callback: the
@@ -221,13 +217,12 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.Equal(SizeLimit, cache.Size);
         }
 
-        // The same key from several threads, every admission backing off from its first loss. A replace
-        // that is admitted must leave the cache holding one entry of that size, and no Set may be
-        // reported as a capacity eviction while the cache is far below its limit: a lost race is not a
-        // full cache.
+        // The same key from several threads. A replace that is admitted must leave the cache holding one
+        // entry of that size, and no Set may be reported as a capacity eviction while the cache is far
+        // below its limit: a lost race is not a full cache.
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [OuterLoop]
-        public void ConcurrentReplaceWithBackoff_KeepsSizeExactAndEvictsNothing()
+        public void ConcurrentReplace_KeepsSizeExactAndEvictsNothing()
         {
             const int ThreadCount = 8;
             const int SetsPerThread = 2_000;
@@ -238,7 +233,6 @@ namespace Microsoft.Extensions.Caching.Memory
             using MemoryCache cache = new(new MemoryCacheOptions
             {
                 SizeLimit = 1_000_000, // far larger than the working set below
-                SizeAdmissionRetryLimit = 0,
                 TrackStatistics = true
             });
 
@@ -271,9 +265,9 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
         }
 
-        // The same shape with the shipped retry limit, so both plain spinning and backing off are in
-        // play. Which one an individual Set takes depends on timing; the invariants do not: every entry
-        // is counted once, and nothing is evicted for capacity while the cache is far below its limit.
+        // The same shape across many keys. Which interleaving an individual Set meets depends on
+        // timing; the invariants do not: every entry is counted once, and nothing is evicted for
+        // capacity while the cache is far below its limit.
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [OuterLoop]
         public void ConcurrentSetReplace_KeepsSizeExactAndEvictsNothing()
@@ -316,10 +310,9 @@ namespace Microsoft.Extensions.Caching.Memory
             Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
         }
 
-        // An admission must not answer "does not fit" from a size it read before it backed off: with
-        // removals running alongside, that size can be obsolete by the time the next attempt is made.
-        // Every insert here fits on its own and the limit is far above the working set, so a Capacity
-        // answer can only be that stale read.
+        // An admission must not answer "does not fit" because another write committed first. Every
+        // insert here fits on its own and the limit is far above the working set, so a Capacity answer
+        // can only come from a decision that was not made against a current total.
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [OuterLoop]
         public void Admission_WithConcurrentRemovals_NeverRefusesAnEntryThatFits()
@@ -332,7 +325,6 @@ namespace Microsoft.Extensions.Caching.Memory
             using MemoryCache cache = new(new MemoryCacheOptions
             {
                 SizeLimit = (long)KeyCount * EntrySize * 64, // room for every key many times over
-                SizeAdmissionRetryLimit = 0,
                 TrackStatistics = true
             });
 
@@ -372,6 +364,71 @@ namespace Microsoft.Extensions.Caching.Memory
 
             WaitForEvictionCallbacksToSettle(evictionReasons);
             Assert.DoesNotContain(EvictionReason.Capacity, evictionReasons);
+        }
+
+        // The admission reserves the entry's size with an unconditional add and takes it back out with a
+        // compensating subtract when the entry does not fit. Nothing of the refused entry is left in the
+        // total by the time the call returns.
+        [Fact]
+        public void Admission_CompensatesTheReservationWhenTheEntryDoesNotFit()
+        {
+            const int SizeLimit = 10;
+
+            using MemoryCache cache = new(new MemoryCacheOptions { SizeLimit = SizeLimit });
+
+            cache.Set("resident", "value", new MemoryCacheEntryOptions { Size = 6 });
+
+            cache.Set("too-big", "value", new MemoryCacheEntryOptions { Size = SizeLimit });
+
+            Assert.False(cache.TryGetValue("too-big", out _));
+            Assert.Equal(6, cache.Size);
+            Assert.True(cache.TryGetValue("resident", out object? resident));
+            Assert.Equal("value", resident);
+        }
+
+        // A replacement is decided against the total with the entry it replaces accounted for, so a
+        // replacement that fits at the limit is admitted, and the tracked size ends up as the new
+        // entry's size alone.
+        [Fact]
+        public void Admission_ReplacementThatFitsAtTheLimitIsAdmitted()
+        {
+            const int SizeLimit = 10;
+
+            using MemoryCache cache = new(new MemoryCacheOptions { SizeLimit = SizeLimit });
+
+            cache.Set("key", "first", new MemoryCacheEntryOptions { Size = 6 });
+            cache.Set("key", "second", new MemoryCacheEntryOptions { Size = 5 });
+
+            Assert.True(cache.TryGetValue("key", out object? value));
+            Assert.Equal("second", value);
+            Assert.Equal(5, cache.Size);
+            Assert.Equal(1, cache.Count);
+        }
+
+        // Entries that together exactly fill the limit must all be admitted: the decision comes from the
+        // total the add returned, so no write can be refused because a concurrent write was in flight.
+        [Fact]
+        public void Admission_AdmitsEntriesThatExactlyFillTheLimit()
+        {
+            const int EntryCount = 64;
+            const int EntrySize = 3;
+            const long SizeLimit = (long)EntryCount * EntrySize;
+
+            using MemoryCache cache = new(new MemoryCacheOptions
+            {
+                SizeLimit = SizeLimit,
+                TrackStatistics = true
+            });
+
+            for (int i = 0; i < EntryCount; i++)
+            {
+                cache.Set(i, i, new MemoryCacheEntryOptions { Size = EntrySize });
+                Assert.True(cache.TryGetValue(i, out _), $"entry {i} was refused while the total was still under the limit");
+            }
+
+            Assert.Equal(EntryCount, cache.Count);
+            Assert.Equal(SizeLimit, cache.Size);
+            Assert.Equal(SizeLimit, cache.GetCurrentStatistics()!.CurrentEstimatedSize);
         }
 
         // Eviction callbacks are dispatched to the thread pool, so a reason recorded straight after the
