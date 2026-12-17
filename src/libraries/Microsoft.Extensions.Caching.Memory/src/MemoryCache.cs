@@ -549,6 +549,9 @@ namespace Microsoft.Extensions.Caching.Memory
         /// entry is either admitted or shown not to fit, giving the core up between attempts so that a
         /// thread that cannot win stops competing with the ones that can.
         /// </returns>
+        /// <summary>
+        /// Decides whether <paramref name="entry"/> may be admitted and, if it may, charges its size.
+        /// </summary>
         private bool UpdateCacheSizeExceedsCapacity(CacheEntry entry, CacheEntry? priorEntry, CoherentState coherentState)
         {
             long sizeLimit = _options.SizeLimitValue;
@@ -558,33 +561,24 @@ namespace Microsoft.Extensions.Caching.Memory
             }
 
             long priorSize = priorEntry?.Size ?? 0;
-            int attemptsBeforeBackoff = _options.SizeAdmissionRetryLimit;
 
-            // A failed CompareExchange means another thread committed in the meantime, so a retry never
-            // makes the decision less exact: every loss is another writer's progress, and the entry is
-            // only ever answered with "does not fit" or admitted. Spinning is right while the counter is
-            // merely warm, but a thread that has lost this many attempts is competing with writers that
-            // keep winning, so from there it backs off between attempts instead of holding the core. It
-            // still never blocks on another thread and never rejects an entry because it lost.
-            for (int attempt = 0; ; attempt++)
+            // Charge the entry first and decide from the total the add returns. The add is unconditional,
+            // so it cannot fail and there is no race to lose: the total it returns is the serialized sum of
+            // every charge, including this entry's and the ones other writers have in flight, which is what
+            // makes the answer exact at the moment it is given. A writer whose total fits keeps the charge;
+            // a writer whose total does not fit undoes it here, because its entry is never inserted and the
+            // caller's rollback only covers an entry that was charged and then failed to be added.
+            long sizeWithEntry = Interlocked.Add(ref coherentState.CacheSize, entry.Size);
+
+            // Same overflow handling as the rest of the accounting: a negative total means the arithmetic
+            // wrapped, and the entry cannot fit.
+            if ((ulong)(sizeWithEntry - priorSize) > (ulong)sizeLimit)
             {
-                if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
-                {
-                    return admitted;
-                }
-
-                if (attempt >= attemptsBeforeBackoff)
-                {
-                    if (attempt < attemptsBeforeBackoff + 16)
-                    {
-                        Thread.SpinWait(4 << Math.Min(attempt - attemptsBeforeBackoff, 8));
-                    }
-                    else
-                    {
-                        Thread.Yield();
-                    }
-                }
+                Interlocked.Add(ref coherentState.CacheSize, -entry.Size);
+                return true;
             }
+
+            return false;
         }
 
         /// <summary>
