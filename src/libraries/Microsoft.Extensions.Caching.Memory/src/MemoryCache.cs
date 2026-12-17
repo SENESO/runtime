@@ -538,17 +538,49 @@ namespace Microsoft.Extensions.Caching.Memory
         }
 
         /// <summary>
-        /// Determines if increasing the cache size by the size of the
-        /// entry would cause it to exceed any size limit on the cache, and commits the size of the
-        /// entry when it would not.
+        /// How many times an over capacity answer is re-verified before it is given. A refusal can be
+        /// caused by another writer's reservation sitting in the running total at the moment this thread
+        /// read it, and a reservation lives only for the dictionary insert that follows the add, so a
+        /// re-check after giving up the core almost always finds it gone.
+        ///
+        /// This is a constant rather than an option because the worst case is the number that has to be
+        /// checkable at a glance: at most three adds and three subtracts, six atomic read-modify-writes,
+        /// no lock, no unbounded spin, no sleep. A write that has room below the limit never gets here,
+        /// so the common path is still one add and one comparison.
+        /// </summary>
+        private const int SizeAdmissionRechecks = 2;
+
+        /// <summary>
+        /// Determines whether increasing the cache size by the size of <paramref name="entry"/> would
+        /// exceed the size limit, and commits the entry's size when it would not.
         /// </summary>
         /// <returns>
-        /// <see langword="true" /> only when the entry does not fit;
-        /// <see langword="false" /> once its size has been committed. Losing a race with another
-        /// writer is never reported as an over capacity answer: the caller keeps attempting until the
-        /// entry is either admitted or shown not to fit, giving the core up between attempts so that a
-        /// thread that cannot win stops competing with the ones that can.
+        /// <see langword="true" /> only when the entry does not fit; <see langword="false" /> once its
+        /// size has been committed.
         /// </returns>
+        /// <remarks>
+        /// The size is added to the running total unconditionally, and the value that add returns is the
+        /// total the decision is made from, so there is no read-then-compare-exchange step here. Without
+        /// that step there is no lost race to report: whichever add lands last sees every earlier one,
+        /// and a write that fits can never be answered "does not fit" because another thread committed
+        /// in between.
+        ///
+        /// The price is a transient overshoot. Between the add and the compensating subtract below the
+        /// running total includes this entry while the dictionary does not; on a replace it also still
+        /// includes the entry being replaced until the caller's swap removes it. Anything that reads the
+        /// total inside that window sees a value that is already on its way back down: MemoryCache.Size,
+        /// which is what MemoryCacheStatistics.CurrentEstimatedSize reports, and the current size that
+        /// OvercapacityCompaction compares its low watermark against. Those reads are estimates by
+        /// contract, and the overshoot is bounded by the sizes of the writes in flight at that instant.
+        /// It cannot persist or accumulate, because every add here is paired with exactly one subtract
+        /// on every path: the compensating one below, or the caller's rollback when the entry never
+        /// reaches the dictionary.
+        ///
+        /// The same window is why an over capacity answer is re-verified before it is given. Another
+        /// writer's reservation can be in the total, which makes this entry look too big while the
+        /// committed total would have held it. Re-checking after yielding lets that reservation land, so
+        /// the answer is only given when it survives <see cref="SizeAdmissionRechecks"/> re-checks.
+        /// </remarks>
         private bool UpdateCacheSizeExceedsCapacity(CacheEntry entry, CacheEntry? priorEntry, CoherentState coherentState)
         {
             long sizeLimit = _options.SizeLimitValue;
@@ -558,69 +590,46 @@ namespace Microsoft.Extensions.Caching.Memory
             }
 
             long priorSize = priorEntry?.Size ?? 0;
-            int attemptsBeforeBackoff = _options.SizeAdmissionRetryLimit;
 
-            // A failed CompareExchange means another thread committed in the meantime, so a retry never
-            // makes the decision less exact: every loss is another writer's progress, and the entry is
-            // only ever answered with "does not fit" or admitted. Spinning is right while the counter is
-            // merely warm, but a thread that has lost this many attempts is competing with writers that
-            // keep winning, so from there it backs off between attempts instead of holding the core. It
-            // still never blocks on another thread and never rejects an entry because it lost.
             for (int attempt = 0; ; attempt++)
             {
-                if (TryUpdateCacheSize(entry, priorSize, sizeLimit, coherentState) is bool admitted)
+                // Add first, decide second. The value the add returns is the total with this entry's
+                // size already in it, and nothing can be interleaved between the add and the value it
+                // returns, so this thread's own reservation cannot be lost to another writer.
+                long sizeAfterAdd = Interlocked.Add(ref coherentState.CacheSize, entry.Size);
+
+                // The capacity decision still accounts for the prior entry being replaced (its size is
+                // freed by the replace), so a same-or-smaller replacement at the size limit is admitted.
+                // However, only the new entry's size is added here. The prior entry's size is decremented
+                // by the caller, atomically with the dictionary swap that actually removes it.
+                // Subtracting the prior size here (before the swap) races with a concurrent RemoveEntry
+                // of the same prior entry and double-counts the decrement, drifting CacheSize negative
+                // and permanently blocking all future inserts.
+                long sizeAfterReplace = sizeAfterAdd - priorSize;
+
+                if ((ulong)sizeAfterReplace <= (ulong)sizeLimit)
                 {
-                    return admitted;
+                    return false;
                 }
 
-                if (attempt >= attemptsBeforeBackoff)
+                // Take the reservation back out. Interlocked.Add is exact, so this restores the total to
+                // the value it had when this attempt started, and the retry below starts from a clean
+                // total rather than from this thread's own leftover.
+                Interlocked.Add(ref coherentState.CacheSize, -entry.Size);
+
+                // The unsigned comparison is deliberate: it treats an overflow, and the negative total
+                // an overflow leaves behind, as "does not fit", exactly as the compare-exchange version
+                // did, and the re-checks below do not change that.
+                if (attempt == SizeAdmissionRechecks)
                 {
-                    if (attempt < attemptsBeforeBackoff + 16)
-                    {
-                        Thread.SpinWait(4 << Math.Min(attempt - attemptsBeforeBackoff, 8));
-                    }
-                    else
-                    {
-                        Thread.Yield();
-                    }
+                    return true;
                 }
+
+                // Another writer's reservation may be what pushed the total over, so give it the core
+                // rather than answering on the first look. Yield, not sleep: this thread is not waiting
+                // for a notification, it is letting the writer ahead of it finish one insert.
+                Thread.Yield();
             }
-        }
-
-        /// <summary>
-        /// Makes one attempt at admitting <paramref name="entry"/>. Returns
-        /// <see langword="null" /> when another thread committed first and the caller has to retry.
-        /// </summary>
-        private static bool? TryUpdateCacheSize(CacheEntry entry, long priorSize, long sizeLimit, CoherentState coherentState)
-        {
-            // Read the tracked size for this attempt instead of carrying one over from an earlier one.
-            // An over capacity answer has to be based on a size that is current when the answer is
-            // given, and a thread that backed off may have missed removals in the meantime.
-            long sizeRead = coherentState.Size;
-
-            // The capacity decision still accounts for the prior entry being replaced (its size is
-            // freed by the replace), so a same-or-smaller replacement at the size limit is admitted.
-            // However, only the new entry's size is committed to CacheSize here. The prior entry's
-            // size is decremented by the caller, atomically with the dictionary swap that actually
-            // removes it. Decrementing the prior size here (before the swap) races with a concurrent
-            // RemoveEntry of the same prior entry and double-counts the decrement, drifting
-            // CacheSize negative and permanently blocking all future inserts.
-            long sizeAfterReplace = sizeRead + entry.Size - priorSize;
-
-            if ((ulong)sizeAfterReplace > (ulong)sizeLimit)
-            {
-                // Exceeds the limit (or overflow); return true without updating the cache size.
-                return true;
-            }
-
-            long committedSize = sizeRead + entry.Size;
-            long original = Interlocked.CompareExchange(ref coherentState.CacheSize, committedSize, sizeRead);
-            if (sizeRead == original)
-            {
-                return false;
-            }
-
-            return null;
         }
 
         private int lockFlag;
