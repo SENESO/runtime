@@ -32,6 +32,14 @@ namespace Microsoft.Extensions.Caching.Memory
         // commit itself. See UpdateCacheSizeExceedsCapacity.
         private readonly object _admissionLock = new object();
 
+        // How long a Set that keeps losing the size race competes before it stops and waits for the
+        // admission lock instead. It is a budget in time rather than a count of attempts on purpose: the
+        // same number of attempts costs several times more on a narrow core than on a wide one, so an
+        // attempt count tuned on one machine is a regression on another. The first quarter of the budget
+        // is spent spinning and the rest yielding, so the thread still gives the core up when it should.
+        private static readonly long s_admissionWaitTicks = Stopwatch.Frequency / 50_000; // 20 us
+        private static readonly long s_admissionSpinTicks = Stopwatch.Frequency / 200_000; // 5 us
+
         private readonly List<Stats>? _allStats;
         private long _accumulatedHits;
         private long _accumulatedMisses;
@@ -568,11 +576,12 @@ namespace Microsoft.Extensions.Caching.Memory
             // makes the decision less exact: every loss is another writer's progress, and the entry is
             // only ever answered with "does not fit" or admitted. Spinning is right while the counter is
             // merely warm, but a thread that has lost this many attempts is competing with writers that
-            // keep winning, so from there it backs off instead of holding the core, and if it keeps losing
-            // it stops competing altogether and waits for the admission lock. It still never blocks on
-            // another thread for the length of that thread's work and never rejects an entry because it
-            // lost.
+            // keep winning, so from there it backs off instead of holding the core, and once it has spent
+            // its wait budget backing off it stops competing altogether and waits for the admission lock.
+            // The budget is what keeps the wait bounded on a machine whose attempts are expensive, and
+            // it never rejects an entry because the thread lost.
             bool escalated = false;
+            long startedWaiting = 0;
 
             for (int attempt = 0; ; attempt++)
             {
@@ -588,20 +597,27 @@ namespace Microsoft.Extensions.Caching.Memory
                         continue;
                     }
 
-                    int sinceBudget = attempt - attemptsBeforeBackoff;
-                    if (sinceBudget < 16)
+                    long now = Stopwatch.GetTimestamp();
+                    if (startedWaiting == 0)
                     {
-                        Thread.SpinWait(4 << Math.Min(sinceBudget, 8));
-                        continue;
+                        startedWaiting = now;
                     }
 
-                    if (sinceBudget < 48)
+                    long waited = now - startedWaiting;
+                    if (waited >= s_admissionWaitTicks)
+                    {
+                        escalated = true;
+                    }
+                    else if (waited < s_admissionSpinTicks)
+                    {
+                        Thread.SpinWait(4 << Math.Min(attempt - attemptsBeforeBackoff, 8));
+                        continue;
+                    }
+                    else
                     {
                         Thread.Yield();
                         continue;
                     }
-
-                    escalated = true;
                 }
 
                 if (TryCommitUnderAdmissionLock(entry, priorSize, sizeLimit, coherentState) is bool committed)
