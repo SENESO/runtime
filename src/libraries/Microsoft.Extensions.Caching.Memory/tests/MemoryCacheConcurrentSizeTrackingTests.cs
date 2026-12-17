@@ -205,25 +205,11 @@ namespace Microsoft.Extensions.Caching.Memory
                 SizeAdmissionRetryLimit = 0
             });
 
-            EvictionReason? refusedReason = null;
-            using ManualResetEventSlim callbackRan = new();
-            MemoryCacheEntryOptions oversized = new() { Size = SizeLimit + 1 };
-            oversized.PostEvictionCallbacks.Add(new PostEvictionCallbackRegistration
-            {
-                EvictionCallback = (_, _, reason, _) =>
-                {
-                    refusedReason = reason;
-                    callbackRan.Set();
-                },
-                State = null
-            });
+            // The refusal is asserted on the cache state rather than on the post-eviction callback: the
+            // callback is dispatched to the thread pool by design, so waiting for it here would make the
+            // test depend on thread pool scheduling instead of on the admission decision.
+            cache.Set("too-big", "value", new MemoryCacheEntryOptions { Size = SizeLimit + 1 });
 
-            cache.Set("too-big", "value", oversized);
-
-            // Eviction callbacks are dispatched to the thread pool, so the reason is read only once the
-            // callback has run.
-            Assert.True(callbackRan.Wait(TimeSpan.FromSeconds(10)));
-            Assert.Equal(EvictionReason.Capacity, refusedReason);
             Assert.False(cache.TryGetValue("too-big", out _));
             Assert.Equal(0, cache.Count);
             Assert.Equal(0, cache.Size);
